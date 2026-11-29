@@ -2,7 +2,7 @@
 // @id              quicksettings-flyout-icon-whacker
 // @name            Sound Icon Cycler
 // @description     Right-click a sound output device in Quick Settings to change its icon
-// @version         3.1
+// @version         3.2
 // @author          akilluminati47
 // @github          https://github.com/akilluminati47
 // @include         ShellHost.exe
@@ -194,6 +194,11 @@ struct ThreadState {
 };
 
 thread_local ThreadState* t_state;
+
+// True while Quick Settings' frame is attached. Until then the retry thread
+// keeps trying (see "Retry until attached").
+std::atomic<bool> g_frameAttached;
+void WakeRetry();
 
 // Threads that have a state, so it can be cleaned up on them on unload.
 SRWLOCK g_threadsLock = SRWLOCK_INIT;
@@ -542,11 +547,10 @@ void OnFrameContentChanged(wux::DependencyObject const&, wux::DependencyProperty
     }
 }
 
-void FindQuickSettings();
-
 void OnFrameUnloaded(wf::IInspectable const&, wux::RoutedEventArgs const&) {
     Wh_Log(L"Quick Settings frame unloaded");
-    FindQuickSettings();
+    g_frameAttached = false;
+    WakeRetry();
 }
 
 // Called from a diagnostics report, inside XAML's tree walk, so the page
@@ -563,6 +567,7 @@ void AttachFrame(ThreadState& st, wuxc::ContentControl const& frame) {
     // being rebuilt: look for the new one.
     st.frameUnloaded = frame.Unloaded(&OnFrameUnloaded);
     st.pageCheckPending = true;
+    g_frameAttached = true;
     Wh_Log(L"Attached to Quick Settings");
 }
 
@@ -631,11 +636,14 @@ struct IXamlDiagnosticsTestHooks : IUnknown {
 void QueueRelease(ThreadState& st, InstanceHandle handle);
 void RequestDiagnostics(bool on);
 
+// Diagnostics connections made so far (1 = the first).
+std::atomic<int> g_connections;
+
 class VisualTreeWatcher
     : public winrt::implements<VisualTreeWatcher, IVisualTreeServiceCallback2, winrt::non_agile> {
    public:
     VisualTreeWatcher(winrt::com_ptr<IUnknown> site)
-        : m_diag(site.as<IXamlDiagnostics>()) {
+        : m_diag(site.as<IXamlDiagnostics>()), m_connection(++g_connections) {
         m_diag->QueryInterface(IID_IXamlDiagnosticsTestHooks, m_hooks.put_void());
     }
 
@@ -657,6 +665,13 @@ class VisualTreeWatcher
     HRESULT STDMETHODCALLTYPE OnVisualTreeChange(ParentChildRelation relation,
                                                  VisualElement element,
                                                  VisualMutationType mutationType) override {
+#ifdef WH_TEST
+        // Test builds: act like the first connection in a freshly started
+        // ShellHost, which never reports the frame.
+        if (g_testBlindFirst && m_connection == 1) {
+            return S_OK;
+        }
+#endif
         // Elements are reported on their own UI thread.
         auto* st = GetThreadState();
 
@@ -695,6 +710,7 @@ class VisualTreeWatcher
 
     winrt::com_ptr<IXamlDiagnostics> m_diag;
     winrt::com_ptr<IXamlDiagnosticsTestHooks> m_hooks;
+    int m_connection;
 };
 
 [[clang::no_destroy]] winrt::com_ptr<VisualTreeWatcher> g_visualTreeWatcher;
@@ -787,14 +803,17 @@ void StopReleases(ThreadState& st) {
 // so it's done on a thread of its own, one request after another.
 SRWLOCK g_diagLock = SRWLOCK_INIT;
 HANDLE g_diagThread;
-bool g_diagAdvised;
+std::atomic<bool> g_diagAdvised;
 bool g_unloading;
 [[clang::no_destroy]] winrt::com_ptr<IUnknown> g_tapSite;
 std::atomic<bool> g_tapInjected;
+// When the diagnostics were last asked for (GetTickCount64).
+std::atomic<ULONGLONG> g_injectedAt;
 
 void DrainAllThreads();
 
-// Off also lets go of the diagnostics entirely.
+// Off lets go of the diagnostics entirely, whatever state they're in, so the
+// next FindQuickSettings starts over. A failed on does the same.
 void RequestDiagnostics(bool on) {
     struct Request {
         bool on;
@@ -816,20 +835,23 @@ void RequestDiagnostics(bool on) {
                 delete request;
 
                 auto watcher = GetVisualTreeWatcher();
-                if (!watcher || on == g_diagAdvised) {
-                    return 0;
-                }
-                HRESULT hr;
+                HRESULT hr = S_OK;
                 if (on) {
+                    if (!watcher || g_diagAdvised) {
+                        return 0;
+                    }
                     g_diagAdvised = true;
                     g_reportCompositionDiagAsDisabled = true;
                     hr = watcher->Advise();
                     g_reportCompositionDiagAsDisabled = false;
                     if (FAILED(hr)) {
+                        // The retry thread starts over.
                         g_diagAdvised = false;
                     }
                 } else {
-                    hr = watcher->Unadvise();
+                    if (watcher && g_diagAdvised) {
+                        hr = watcher->Unadvise();
+                    }
                     g_diagAdvised = false;
                     DrainAllThreads();
                     ExchangeVisualTreeWatcher(nullptr);
@@ -955,11 +977,20 @@ HRESULT InjectWindhawkTAP() noexcept {
 }
 
 // Connects to the diagnostics and looks for the frame, unless already looking.
+// Retry thread only.
 void FindQuickSettings() {
     if (g_unloading || g_tapInjected.exchange(true)) {
         return;
     }
-    HRESULT hr = InjectWindhawkTAP();
+    g_injectedAt = GetTickCount64();
+    HRESULT hr;
+#ifdef WH_TEST
+    if (g_testFailInjects > 0) {
+        g_testFailInjects--;
+        hr = E_FAIL;
+    } else
+#endif
+    hr = InjectWindhawkTAP();
     Wh_Log(L"InjectWindhawkTAP: %08X", hr);
     if (FAILED(hr)) {
         g_tapInjected = false;
@@ -1013,52 +1044,6 @@ bool RunFromWindowThread(HWND hWnd, RunFromWindowThreadProc_t proc, PVOID procPa
     return true;
 }
 
-bool RunFromWindowThreadViaPostMessage(HWND hWnd, RunFromWindowThreadProc_t proc, PVOID procParam) {
-    static const UINT msg = RegisterWindowMessage(
-        L"Windhawk_RunFromWindowThreadViaPostMessage_" WH_MOD_ID);
-
-    struct PARAM {
-        RunFromWindowThreadProc_t proc;
-        PVOID procParam;
-        HHOOK hook;
-    };
-
-    DWORD dwThreadId = GetWindowThreadProcessId(hWnd, nullptr);
-    if (dwThreadId == 0) {
-        return false;
-    }
-
-    HHOOK hook = SetWindowsHookEx(
-        WH_GETMESSAGE,
-        [](int nCode, WPARAM wParam, LPARAM lParam) -> LRESULT {
-            if (nCode == HC_ACTION && wParam == PM_REMOVE) {
-                MSG* m = (MSG*)lParam;
-                if (m->message == msg) {
-                    auto* param = (PARAM*)m->lParam;
-                    if (param) {
-                        param->proc(param->procParam);
-                        UnhookWindowsHookEx(param->hook);
-                        delete param;
-                        m->lParam = 0;
-                    }
-                }
-            }
-            return CallNextHookEx(nullptr, nCode, wParam, lParam);
-        },
-        nullptr, dwThreadId);
-    if (!hook) {
-        return false;
-    }
-
-    auto* param = new PARAM{proc, procParam, hook};
-    if (!PostMessage(hWnd, msg, 0, (LPARAM)param)) {
-        UnhookWindowsHookEx(hook);
-        delete param;
-        return false;
-    }
-    return true;
-}
-
 // Runs proc on every UI thread that has a state. Any window of the thread
 // will do (the Quick Settings window itself is hidden from enumeration).
 void ForEachUiThread(RunFromWindowThreadProc_t proc) {
@@ -1098,8 +1083,8 @@ void OnWindowCreated(HWND hWnd, LPCWSTR lpClassName) {
         return;
     }
     Wh_Log(L"ControlCenterWindow created");
-    // XAML isn't ready yet here; look once the window's thread is idle.
-    RunFromWindowThreadViaPostMessage(hWnd, [](PVOID) { FindQuickSettings(); }, nullptr);
+    // XAML isn't ready yet here; the retry thread looks once it settles.
+    WakeRetry();
 }
 
 using CreateWindowInBand_t = HWND(WINAPI*)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, PVOID, DWORD);
@@ -1160,6 +1145,191 @@ LSTATUS WINAPI RegQueryValueExW_Hook(HKEY hKey, LPCWSTR lpValueName, LPDWORD lpR
         *lpcbData = sizeof(DWORD);
     }
     return ERROR_SUCCESS;
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// Retry until attached
+//
+// A ShellHost started at sign-in (or after a crash) loads the mod while Quick
+// Settings is still being built. Diagnostics connected then can stay blind to
+// the frame for good, so the mod looked dead until it was turned off and on.
+// This thread keeps at it instead:
+// - connects once Quick Settings exists and ShellHost has settled;
+// - starts over if a connection fails or never comes up;
+// - starts over if Quick Settings shows and the frame still isn't found
+//   (a new connection walks the whole finished tree).
+// Once attached it only sleeps; it wakes again if the frame goes away.
+
+constexpr ULONGLONG kSettleMs = 5000;         // after ShellHost starts
+constexpr ULONGLONG kConnectTimeoutMs = 5000; // no working connection by then
+constexpr ULONGLONG kShownGraceMs = 2500;     // shown, frame not found by then
+constexpr DWORD kPollMinMs = 1000;
+constexpr DWORD kPollMaxMs = 30000;
+
+HANDLE g_retryThread;
+HANDLE g_retryStop;
+HANDLE g_retryWake;
+std::atomic<ULONGLONG> g_shownAt;  // Quick Settings last shown
+// For modstate / logs: connection attempts and restarts.
+std::atomic<int> g_connects;
+std::atomic<int> g_restarts;
+
+void WakeRetry() {
+    if (HANDLE wake = g_retryWake) {
+        SetEvent(wake);
+    }
+}
+
+HWND FindControlCenterWindow() {
+    // FindWindowEx, not EnumWindows: the window is in a z-order band.
+    DWORD self = GetCurrentProcessId();
+    for (HWND h = nullptr; (h = FindWindowEx(nullptr, h, L"ControlCenterWindow", nullptr));) {
+        DWORD pid = 0;
+        if (GetWindowThreadProcessId(h, &pid) && pid == self) {
+            return h;
+        }
+    }
+    return nullptr;
+}
+
+ULONGLONG ProcessAgeMs() {
+    FILETIME created, exited, kernel, user, now;
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+        return ~0ull;
+    }
+    GetSystemTimeAsFileTime(&now);
+    ULARGE_INTEGER c{{created.dwLowDateTime, created.dwHighDateTime}};
+    ULARGE_INTEGER n{{now.dwLowDateTime, now.dwHighDateTime}};
+    return n.QuadPart > c.QuadPart ? (n.QuadPart - c.QuadPart) / 10000 : 0;
+}
+
+void CALLBACK OnShowEvent(HWINEVENTHOOK, DWORD, HWND hWnd, LONG idObject, LONG idChild, DWORD, DWORD) {
+    if (idObject != OBJID_WINDOW || idChild != CHILDID_SELF || !hWnd || g_frameAttached) {
+        return;
+    }
+    WCHAR cls[32];
+    if (GetClassName(hWnd, cls, ARRAYSIZE(cls)) && _wcsicmp(cls, L"ControlCenterWindow") == 0) {
+        g_shownAt = GetTickCount64();
+        WakeRetry();
+    }
+}
+
+// One look. Returns how long to wait before the next (INFINITE: until woken).
+DWORD CheckAttached(DWORD* poll, ULONGLONG* lastRestart) {
+    if (g_unloading || g_frameAttached) {
+        *poll = kPollMinMs;
+        return INFINITE;
+    }
+    ULONGLONG now = GetTickCount64();
+    auto backoff = [&] {
+        DWORD wait = *poll;
+        *poll = std::min<DWORD>(*poll * 2, kPollMaxMs);
+        return wait;
+    };
+
+    if (!g_tapInjected) {
+        if (!GetModuleHandle(L"Windows.UI.Xaml.dll") || !FindControlCenterWindow()) {
+            return backoff();  // not built yet
+        }
+        ULONGLONG age = ProcessAgeMs();
+        if (age < kSettleMs) {
+            return (DWORD)(kSettleMs - age);
+        }
+        g_connects++;
+        FindQuickSettings();
+        return g_tapInjected ? (DWORD)kConnectTimeoutMs : backoff();
+    }
+
+    // Connected, or asked to be: is it working?
+    ULONGLONG since = now - g_injectedAt;
+    bool noConnection = !g_diagAdvised && since >= kConnectTimeoutMs;
+    ULONGLONG shown = g_shownAt;
+    bool blind = g_diagAdvised && shown > g_injectedAt && now - shown >= kShownGraceMs;
+    if (!noConnection && !blind) {
+        if (!g_diagAdvised) {
+            return (DWORD)(kConnectTimeoutMs - since);
+        }
+        if (shown > g_injectedAt) {
+            return (DWORD)(kShownGraceMs - (now - shown));
+        }
+        return INFINITE;  // waiting for Quick Settings to show
+    }
+    // Not more than once every few seconds, in case something keeps failing.
+    if (now - *lastRestart < kPollMinMs * 3) {
+        return (DWORD)(kPollMinMs * 3 - (now - *lastRestart));
+    }
+    *lastRestart = now;
+    g_restarts++;
+    Wh_Log(L"Not attached (%s), starting over", noConnection ? L"no connection" : L"frame not reported");
+    RequestDiagnostics(false);
+    return 500;
+}
+
+DWORD WINAPI RetryThread(LPVOID) {
+    MSG msg;
+    PeekMessage(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);  // message queue for the hooks
+    DWORD self = GetCurrentProcessId();
+    HWINEVENTHOOK show = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, OnShowEvent, self,
+                                         0, WINEVENT_OUTOFCONTEXT);
+    HWINEVENTHOOK uncloak = SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr,
+                                            OnShowEvent, self, 0, WINEVENT_OUTOFCONTEXT);
+
+    DWORD poll = kPollMinMs;
+    ULONGLONG lastRestart = 0;
+    ULONGLONG due = 0;  // next look; ~0 = only when woken
+    HANDLE events[] = {g_retryStop, g_retryWake};
+    for (;;) {
+        ULONGLONG now = GetTickCount64();
+        DWORD wait = due == ~0ull ? INFINITE : due > now ? (DWORD)(due - now) : 0;
+        DWORD r = MsgWaitForMultipleObjects(2, events, FALSE, wait, QS_ALLINPUT);
+        if (r == WAIT_OBJECT_0 || r == WAIT_FAILED) {
+            break;
+        }
+        if (r == WAIT_OBJECT_0 + 2) {
+            // Hook events; one that matters wakes this thread.
+            while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                DispatchMessage(&msg);
+            }
+            continue;
+        }
+        if (r == WAIT_OBJECT_0 + 1) {
+            poll = kPollMinMs;  // something changed: look soon
+        }
+        DWORD next;
+        try {
+            next = CheckAttached(&poll, &lastRestart);
+        } catch (...) {
+            next = kPollMaxMs;
+        }
+        due = next == INFINITE ? ~0ull : GetTickCount64() + next;
+    }
+
+    if (show) {
+        UnhookWinEvent(show);
+    }
+    if (uncloak) {
+        UnhookWinEvent(uncloak);
+    }
+    return 0;
+}
+
+void StartRetryThread() {
+    g_retryStop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
+    g_retryWake = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    if (g_retryStop && g_retryWake) {
+        g_retryThread = CreateThread(nullptr, 0, RetryThread, nullptr, 0, nullptr);
+    }
+}
+
+void StopRetryThread() {
+    if (g_retryStop) {
+        SetEvent(g_retryStop);
+    }
+    if (g_retryThread) {
+        WaitForSingleObject(g_retryThread, INFINITE);
+        CloseHandle(g_retryThread);
+        g_retryThread = nullptr;
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -1240,6 +1410,7 @@ HRESULT STDMETHODCALLTYPE PropertyStore_GetValue_Hook(IPropertyStore* self, REFP
 
 // GetValue isn't exported; its address comes from a real endpoint property
 // store, made on a thread of its own so COM isn't set up on the app's threads.
+// Tried again for a while if no device is there yet (audio still starting).
 DWORD WINAPI HookSettingsApp(LPVOID) {
     static constexpr CLSID kClsidEnumerator = {
         0xbcde0395, 0xe52f, 0x467c, {0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e}};
@@ -1248,7 +1419,10 @@ DWORD WINAPI HookSettingsApp(LPVOID) {
 
     HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     void* getValue = nullptr;
-    {
+    for (int attempt = 0; !getValue && attempt < 60; attempt++) {
+        if (attempt > 0 && WaitForSingleObject(g_retryStop, 1000) != WAIT_TIMEOUT) {
+            break;
+        }
         winrt::com_ptr<IMMDeviceEnumerator> enumerator;
         winrt::com_ptr<IMMDeviceCollection> devices;
         winrt::com_ptr<IMMDevice> device;
@@ -1271,6 +1445,9 @@ DWORD WINAPI HookSettingsApp(LPVOID) {
     if (!getValue) {
         Wh_Log(L"No audio endpoint property store");
         return 0;
+    }
+    if (WaitForSingleObject(g_retryStop, 0) != WAIT_TIMEOUT) {
+        return 0;  // unloading
     }
     Wh_SetFunctionHook(getValue, (void*)PropertyStore_GetValue_Hook,
                        (void**)&PropertyStore_GetValue_Original);
@@ -1326,15 +1503,14 @@ void Wh_ModAfterInit() {
     Wh_Log(L">");
 
     if (g_isSettingsApp) {
+        g_retryStop = CreateEvent(nullptr, TRUE, FALSE, nullptr);
         g_settingsHookThread = CreateThread(nullptr, 0, HookSettingsApp, nullptr, 0, nullptr);
         return;
     }
 
-    // ShellHost already running: look now. Otherwise the window hook looks
-    // once Quick Settings is created.
-    if (GetModuleHandle(L"Windows.UI.Xaml.dll")) {
-        FindQuickSettings();
-    }
+    // Looks right away if ShellHost has been running a while (the mod was
+    // just turned on), else once Quick Settings is built; then until attached.
+    StartRetryThread();
 }
 
 void Wh_ModBeforeUninit() {
@@ -1342,9 +1518,14 @@ void Wh_ModBeforeUninit() {
 
     // Hooks are removed after this; don't let one be added later.
     if (g_settingsHookThread) {
+        SetEvent(g_retryStop);
         WaitForSingleObject(g_settingsHookThread, INFINITE);
         CloseHandle(g_settingsHookThread);
         g_settingsHookThread = nullptr;
+    }
+    if (g_isSettingsApp && g_retryStop) {
+        CloseHandle(g_retryStop);
+        g_retryStop = nullptr;
     }
 }
 
@@ -1355,7 +1536,9 @@ void Wh_ModUninit() {
         return;
     }
 
-    // Let a pending on/off request finish, then make sure reports are off.
+    // No more tries; then let a pending on/off request finish and make sure
+    // reports are off.
+    StopRetryThread();
     AcquireSRWLockExclusive(&g_diagLock);
     g_unloading = true;
     HANDLE thread = g_diagThread;
@@ -1376,6 +1559,12 @@ void Wh_ModUninit() {
     ForEachUiThread([](PVOID) { UninitThread(); });
     ExchangeVisualTreeWatcher(nullptr);
     g_tapSite = nullptr;
+
+    HANDLE wake = g_retryWake;
+    g_retryWake = nullptr;
+    CloseHandle(wake);
+    CloseHandle(g_retryStop);
+    g_retryStop = nullptr;
 }
 
 void Wh_ModSettingsChanged() {

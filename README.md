@@ -8,4 +8,6 @@ Windhawk mod. Right-click a sound device in Quick Settings (Win+Ctrl+V) to chang
 
 Settings > System > Sound follows the choice.
 
+After sign-in it keeps trying until Quick Settings is hooked, so no off/on toggle is needed.
+
 Install: paste `quicksettings-flyout-icon-whacker.wh.cpp` into Windhawk → Create a new mod → Compile.
