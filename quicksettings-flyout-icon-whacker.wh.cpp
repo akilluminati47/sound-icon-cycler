@@ -2,7 +2,7 @@
 // @id              quicksettings-flyout-icon-whacker
 // @name            Sound Icon Cycler
 // @description     Right-click a sound output device in Quick Settings to change its icon
-// @version         3.3
+// @version         3.4
 // @author          akilluminati47
 // @github          https://github.com/akilluminati47
 // @include         ShellHost.exe
@@ -873,6 +873,8 @@ void RequestDiag(DiagRequest mode) {
                     if (FAILED(hr)) {
                         // The retry thread starts over.
                         g_diagAdvised = false;
+                    } else {
+                        WakeRetry();  // a showing may already be waiting on this
                     }
                 } else {
                     if (watcher && g_diagAdvised) {
@@ -1187,14 +1189,17 @@ LSTATUS WINAPI RegQueryValueExW_Hook(HKEY hKey, LPCWSTR lpValueName, LPDWORD lpR
 // - connects once Quick Settings exists and ShellHost has settled;
 // - starts over if a connection fails or never comes up;
 // - when Quick Settings shows and the frame isn't found yet, looks again at
-//   once (Quick Settings builds its page on the first opening, which a
-//   connection made earlier isn't told about; a new advise walks the tree);
+//   once and a few times in the next 1.5 s (Quick Settings builds its page on
+//   the first opening, which a connection made earlier isn't told about; a
+//   new advise walks the tree, and in a just-started ShellHost the page can
+//   take a moment);
 // - starts over if the frame still isn't found a little later.
 // Once attached it only sleeps; it wakes again if the frame goes away.
 
 constexpr ULONGLONG kSettleMs = 5000;         // after ShellHost starts
 constexpr ULONGLONG kConnectTimeoutMs = 5000; // no working connection by then
 constexpr ULONGLONG kShownGraceMs = 2500;     // shown, frame not found by then
+constexpr ULONGLONG kRewalkMs[] = {0, 300, 800, 1500};  // after a showing: look again
 constexpr DWORD kPollMinMs = 1000;
 constexpr DWORD kPollMaxMs = 30000;
 
@@ -1203,6 +1208,10 @@ HANDLE g_retryStop;
 HANDLE g_retryWake;
 std::atomic<ULONGLONG> g_shownAt;    // Quick Settings last shown
 std::atomic<ULONGLONG> g_rewalkedAt; // last looked again for a showing
+// The showing being looked again for, and the next kRewalkMs step (retry
+// thread only).
+ULONGLONG g_rewalkFrom;
+size_t g_rewalkStep;
 // For modstate / logs: connection attempts and restarts.
 std::atomic<int> g_connects;
 std::atomic<int> g_restarts;
@@ -1274,21 +1283,40 @@ DWORD CheckAttached(DWORD* poll, ULONGLONG* lastRestart) {
     }
 
     // Connected, or asked to be: is it working?
-    ULONGLONG since = now - g_injectedAt;
+    ULONGLONG injectedAt = g_injectedAt;
+    ULONGLONG since = now - injectedAt;
     bool noConnection = !g_diagAdvised && since >= kConnectTimeoutMs;
+    // A showing this connection should find the frame for: one since it was
+    // made, or just before (Quick Settings may still be building its page).
+    // Timed from whichever came last.
     ULONGLONG shown = g_shownAt;
-    if (g_diagAdvised && shown > g_injectedAt && shown > g_rewalkedAt) {
-        g_rewalkedAt = now;
-        Wh_Log(L"Quick Settings shown, frame not found yet: looking again");
-        RequestDiag(kDiagRewalk);
+    bool showing = shown && shown + kShownGraceMs > injectedAt;
+    ULONGLONG from = std::max(shown, injectedAt);
+    if (showing && g_diagAdvised) {
+        if (from != g_rewalkFrom) {
+            g_rewalkFrom = from;
+            g_rewalkStep = 0;
+        }
+        if (g_rewalkStep < ARRAYSIZE(kRewalkMs) && now - from >= kRewalkMs[g_rewalkStep]) {
+            while (g_rewalkStep < ARRAYSIZE(kRewalkMs) && now - from >= kRewalkMs[g_rewalkStep]) {
+                g_rewalkStep++;  // one look for any steps already due
+            }
+            g_rewalkedAt = now;
+            Wh_Log(L"Quick Settings shown, frame not found yet: looking again (%d)", (int)g_rewalkStep);
+            RequestDiag(kDiagRewalk);
+        }
     }
-    bool blind = g_diagAdvised && shown > g_injectedAt && now - shown >= kShownGraceMs;
+    bool blind = g_diagAdvised && showing && now - from >= kShownGraceMs;
     if (!noConnection && !blind) {
         if (!g_diagAdvised) {
             return (DWORD)(kConnectTimeoutMs - since);
         }
-        if (shown > g_injectedAt) {
-            return (DWORD)(kShownGraceMs - (now - shown));
+        if (showing) {
+            ULONGLONG due = from + kShownGraceMs;
+            if (g_rewalkStep < ARRAYSIZE(kRewalkMs)) {
+                due = std::min(due, from + kRewalkMs[g_rewalkStep]);
+            }
+            return due > now ? (DWORD)(due - now) : 0;
         }
         return INFINITE;  // waiting for Quick Settings to show
     }
