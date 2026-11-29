@@ -2,7 +2,7 @@
 // @id              quicksettings-flyout-icon-whacker
 // @name            Sound Icon Cycler
 // @description     Right-click a sound output device in Quick Settings to change its icon
-// @version         3.2
+// @version         3.3
 // @author          akilluminati47
 // @github          https://github.com/akilluminati47
 // @include         ShellHost.exe
@@ -638,6 +638,7 @@ void RequestDiagnostics(bool on);
 
 // Diagnostics connections made so far (1 = the first).
 std::atomic<int> g_connections;
+extern std::atomic<int> g_rewalks;
 
 class VisualTreeWatcher
     : public winrt::implements<VisualTreeWatcher, IVisualTreeServiceCallback2, winrt::non_agile> {
@@ -667,8 +668,9 @@ class VisualTreeWatcher
                                                  VisualMutationType mutationType) override {
 #ifdef WH_TEST
         // Test builds: act like the first connection in a freshly started
-        // ShellHost, which never reports the frame.
-        if (g_testBlindFirst && m_connection == 1) {
+        // ShellHost, which doesn't report the frame until it looks again
+        // (test_blind_hard: not even then).
+        if (g_testBlindFirst && m_connection == 1 && (g_testBlindHard || g_rewalks == 0)) {
             return S_OK;
         }
 #endif
@@ -812,22 +814,31 @@ std::atomic<ULONGLONG> g_injectedAt;
 
 void DrainAllThreads();
 
+// Looks again (advise anew) after Quick Settings shows; for modstate / logs.
+std::atomic<int> g_rewalks;
+
+enum DiagRequest { kDiagOff, kDiagOn, kDiagRewalk };
+
 // Off lets go of the diagnostics entirely, whatever state they're in, so the
-// next FindQuickSettings starts over. A failed on does the same.
-void RequestDiagnostics(bool on) {
+// next FindQuickSettings starts over. A failed on does the same. Rewalk
+// advises again on the same connection: one made before Quick Settings built
+// its page isn't told about the page, but a new advise walks the whole tree
+// as it is now.
+void RequestDiag(DiagRequest mode) {
     struct Request {
-        bool on;
+        DiagRequest mode;
         HANDLE previous;
     };
 
     AcquireSRWLockExclusive(&g_diagLock);
     if (!g_unloading) {
-        auto* request = new Request{on, g_diagThread};
+        auto* request = new Request{mode, g_diagThread};
         HANDLE thread = CreateThread(
             nullptr, 0,
             [](LPVOID param) -> DWORD {
                 auto* request = (Request*)param;
-                bool on = request->on;
+                DiagRequest mode = request->mode;
+                bool on = mode != kDiagOff;
                 if (request->previous) {
                     WaitForSingleObject(request->previous, INFINITE);
                     CloseHandle(request->previous);
@@ -836,6 +847,21 @@ void RequestDiagnostics(bool on) {
 
                 auto watcher = GetVisualTreeWatcher();
                 HRESULT hr = S_OK;
+                if (mode == kDiagRewalk) {
+                    if (!watcher || !g_diagAdvised || g_frameAttached) {
+                        return 0;
+                    }
+                    watcher->Unadvise();
+                    g_reportCompositionDiagAsDisabled = true;
+                    hr = watcher->Advise();
+                    g_reportCompositionDiagAsDisabled = false;
+                    if (FAILED(hr)) {
+                        g_diagAdvised = false;  // the retry thread starts over
+                    }
+                    g_rewalks++;
+                    Wh_Log(L"Diagnostics looked again: %08X", hr);
+                    return 0;
+                }
                 if (on) {
                     if (!watcher || g_diagAdvised) {
                         return 0;
@@ -869,6 +895,10 @@ void RequestDiagnostics(bool on) {
         }
     }
     ReleaseSRWLockExclusive(&g_diagLock);
+}
+
+void RequestDiagnostics(bool on) {
+    RequestDiag(on ? kDiagOn : kDiagOff);
 }
 
 // {5A1D3C2E-7B4F-4E21-9C8A-3F6E2D1B0A97}
@@ -1156,8 +1186,10 @@ LSTATUS WINAPI RegQueryValueExW_Hook(HKEY hKey, LPCWSTR lpValueName, LPDWORD lpR
 // This thread keeps at it instead:
 // - connects once Quick Settings exists and ShellHost has settled;
 // - starts over if a connection fails or never comes up;
-// - starts over if Quick Settings shows and the frame still isn't found
-//   (a new connection walks the whole finished tree).
+// - when Quick Settings shows and the frame isn't found yet, looks again at
+//   once (Quick Settings builds its page on the first opening, which a
+//   connection made earlier isn't told about; a new advise walks the tree);
+// - starts over if the frame still isn't found a little later.
 // Once attached it only sleeps; it wakes again if the frame goes away.
 
 constexpr ULONGLONG kSettleMs = 5000;         // after ShellHost starts
@@ -1169,7 +1201,8 @@ constexpr DWORD kPollMaxMs = 30000;
 HANDLE g_retryThread;
 HANDLE g_retryStop;
 HANDLE g_retryWake;
-std::atomic<ULONGLONG> g_shownAt;  // Quick Settings last shown
+std::atomic<ULONGLONG> g_shownAt;    // Quick Settings last shown
+std::atomic<ULONGLONG> g_rewalkedAt; // last looked again for a showing
 // For modstate / logs: connection attempts and restarts.
 std::atomic<int> g_connects;
 std::atomic<int> g_restarts;
@@ -1244,6 +1277,11 @@ DWORD CheckAttached(DWORD* poll, ULONGLONG* lastRestart) {
     ULONGLONG since = now - g_injectedAt;
     bool noConnection = !g_diagAdvised && since >= kConnectTimeoutMs;
     ULONGLONG shown = g_shownAt;
+    if (g_diagAdvised && shown > g_injectedAt && shown > g_rewalkedAt) {
+        g_rewalkedAt = now;
+        Wh_Log(L"Quick Settings shown, frame not found yet: looking again");
+        RequestDiag(kDiagRewalk);
+    }
     bool blind = g_diagAdvised && shown > g_injectedAt && now - shown >= kShownGraceMs;
     if (!noConnection && !blind) {
         if (!g_diagAdvised) {
