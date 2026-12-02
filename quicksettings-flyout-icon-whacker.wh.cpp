@@ -2,7 +2,7 @@
 // @id              quicksettings-flyout-icon-whacker
 // @name            Sound Icon Cycler
 // @description     Right-click a sound output device in Quick Settings to change its icon
-// @version         3.4
+// @version         3.5
 // @author          akilluminati47
 // @github          https://github.com/akilluminati47
 // @include         ShellHost.exe
@@ -20,6 +20,8 @@ Fix wrong device icons in the Quick Settings sound output list (Win+Ctrl+V).
 - **Right-click** a device: next icon
 - **Shift + right-click**: previous icon
 - **Ctrl + right-click**: back to the Windows icon
+
+Also keeps the spatial sound choice ticked after switching devices.
 
 Each device keeps its own icon. Settings > System > Sound shows the closest
 match (speakers, headphones, headset or display) next time it opens.
@@ -39,6 +41,7 @@ match (speakers, headphones, headset or display) next time it opens.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -182,6 +185,14 @@ struct ThreadState {
     int pageLayoutPasses = 0;
     winrt::weak_ref<wuxc::ListView> list;
     winrt::event_token listToken{};
+    winrt::event_token listSelectionToken{};
+
+    // The spatial sound list on the same page, and the check that ticks its
+    // choice again after a device switch (see "Spatial sound").
+    winrt::weak_ref<wuxc::ListView> spatial;
+    winrt::event_token spatialToken{};
+    winrt::Windows::System::DispatcherQueueTimer spatialTimer{nullptr};
+    winrt::event_token spatialTick{};
 
     std::vector<Row> rows;
     wf::IInspectable rightTappedHandler{nullptr};
@@ -452,9 +463,179 @@ void OnContainerContentChanging(wuxc::ListViewBase const&,
     }
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// Spatial sound
+//
+// The page's spatial sound list shows the current device's choices
+// (PossibleValues) with the choice ticked through a binding to Value. On a
+// device switch Windows sets the new Value and then rebuilds the choices, which
+// drops the tick; about half the switches end with nothing ticked though the
+// choice is still set. Once a switch settles, the list's own binding is applied
+// again, so it reads Value and ticks it. Nothing is written to Windows.
+
+constexpr WCHAR kListContentName[] = L"ListContent";
+constexpr WCHAR kSpatialTitleName[] = L"SpatialGroupTitle";
+constexpr auto kSpatialSettle = std::chrono::milliseconds{150};
+
+// The list next to the "Spatial sound" title.
+wuxc::ListView FindSpatialList(wux::DependencyObject const& root, int depth = 0) {
+    if (depth > 64) {
+        return nullptr;
+    }
+    int count = VisualTreeHelper::GetChildrenCount(root);
+    for (int i = 0; i < count; i++) {
+        auto child = VisualTreeHelper::GetChild(root, i);
+        if (auto title = child.try_as<wuxc::TextBlock>(); title && title.Name() == kSpatialTitleName) {
+            for (int j = 0; j < count; j++) {
+                if (auto list = VisualTreeHelper::GetChild(root, j).try_as<wuxc::ListView>()) {
+                    return list;
+                }
+            }
+            return nullptr;
+        }
+        if (auto list = FindSpatialList(child, depth + 1)) {
+            return list;
+        }
+    }
+    return nullptr;
+}
+
+std::optional<std::wstring> StringOf(wf::IInspectable const& value) {
+    auto pv = value ? value.try_as<wf::IPropertyValue>() : nullptr;
+    if (!pv || pv.Type() != wf::PropertyType::String) {
+        return std::nullopt;
+    }
+    return std::wstring(pv.GetString());
+}
+
+void ScheduleSpatialCheck(ThreadState& st);
+
+void OnSpatialSelectionChanged(wf::IInspectable const& sender, wuxc::SelectionChangedEventArgs const&) {
+    auto* st = t_state;
+    if (!st) {
+        return;
+    }
+    try {
+        if (auto list = sender.try_as<wuxc::ListView>(); list && list.SelectedIndex() < 0) {
+            ScheduleSpatialCheck(*st);
+        }
+    } catch (...) {
+        Wh_Log(L"Error %08X", winrt::to_hresult());
+    }
+}
+
+void UnhookSpatial(ThreadState& st) {
+    if (auto list = st.spatial.get()) {
+        list.SelectionChanged(st.spatialToken);
+    }
+    st.spatial = nullptr;
+}
+
+// The spatial list of the page the output list is on, once it's built.
+wuxc::ListView GetSpatialList(ThreadState& st) {
+    if (auto list = st.spatial.get()) {
+        return list;
+    }
+    UnhookSpatial(st);
+    auto output = st.list.get();
+    if (!output) {
+        return nullptr;
+    }
+    wux::DependencyObject content = output;
+    for (int i = 0; content && i < 40; i++) {
+        if (auto fe = content.try_as<wux::FrameworkElement>(); fe && fe.Name() == kListContentName) {
+            break;
+        }
+        content = VisualTreeHelper::GetParent(content);
+    }
+    auto list = content ? FindSpatialList(content) : nullptr;
+    if (list) {
+        st.spatial = winrt::make_weak(list);
+        st.spatialToken = list.SelectionChanged(&OnSpatialSelectionChanged);
+    }
+    return list;
+}
+
+void CheckSpatial(ThreadState& st) {
+    auto list = GetSpatialList(st);
+    if (!list || list.SelectedIndex() >= 0) {
+        return;
+    }
+    auto items = list.Items();
+    uint32_t count = items.Size();
+    if (count == 0) {
+        return;
+    }
+
+    // Only when Windows' choice is one of the choices shown.
+    auto value = StringOf([&]() -> wf::IInspectable {
+        auto data = list.DataContext().try_as<wux::Data::ICustomPropertyProvider>();
+        auto prop = data ? data.GetCustomProperty(L"Value") : nullptr;
+        return prop && prop.CanRead() ? prop.GetValue(data) : nullptr;
+    }());
+    bool shown = false;
+    for (uint32_t i = 0; value && i < count && !shown; i++) {
+        shown = StringOf(items.GetAt(i)) == value;
+    }
+    auto expr = list.GetBindingExpression(wuxc::Primitives::Selector::SelectedValueProperty());
+    if (!shown || !expr) {
+        return;
+    }
+
+    // Applying the binding again reads Value into the list (nothing is
+    // written back).
+    list.SetBinding(wuxc::Primitives::Selector::SelectedValueProperty(), expr.ParentBinding());
+    Wh_Log(L"Spatial sound ticked again: %s -> %d", value->c_str(), list.SelectedIndex());
+}
+
+void ScheduleSpatialCheck(ThreadState& st) {
+    try {
+        if (!st.spatialTimer) {
+            auto queue = winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
+            if (!queue) {
+                return;
+            }
+            st.spatialTimer = queue.CreateTimer();
+            st.spatialTimer.IsRepeating(false);
+            st.spatialTimer.Interval(kSpatialSettle);
+            st.spatialTick = st.spatialTimer.Tick([](auto&&, auto&&) {
+                if (auto* st = t_state) {
+                    try {
+                        CheckSpatial(*st);
+                    } catch (...) {
+                        Wh_Log(L"Error %08X", winrt::to_hresult());
+                    }
+                }
+            });
+        }
+        // From the last change: a switch changes the list a few times.
+        st.spatialTimer.Stop();
+        st.spatialTimer.Start();
+    } catch (...) {
+        Wh_Log(L"Error %08X", winrt::to_hresult());
+    }
+}
+
+void StopSpatial(ThreadState& st) {
+    if (st.spatialTimer) {
+        st.spatialTimer.Stop();
+        st.spatialTimer.Tick(st.spatialTick);
+        st.spatialTimer = nullptr;
+    }
+    UnhookSpatial(st);
+}
+
+void OnOutputSelectionChanged(wf::IInspectable const&, wuxc::SelectionChangedEventArgs const&) {
+    if (auto* st = t_state) {
+        ScheduleSpatialCheck(*st);
+    }
+}
+
 void UnhookList(ThreadState& st) {
+    UnhookSpatial(st);
     if (auto list = st.list.get()) {
         list.ContainerContentChanging(st.listToken);
+        list.SelectionChanged(st.listSelectionToken);
     }
     st.list = nullptr;
 }
@@ -464,6 +645,7 @@ void HookList(ThreadState& st, wuxc::ListView const& list) {
         UnhookList(st);
         st.list = winrt::make_weak(list);
         st.listToken = list.ContainerContentChanging(&OnContainerContentChanging);
+        st.listSelectionToken = list.SelectionChanged(&OnOutputSelectionChanged);
     }
     // Rows already there.
     auto count = list.Items().Size();
@@ -587,6 +769,7 @@ void UninitThread() {
             frame.Unloaded(st->frameUnloaded);
         }
         StopPageWatch(*st);
+        StopSpatial(*st);
         UnhookList(*st);
     } catch (...) {
         Wh_Log(L"Error %08X", winrt::to_hresult());
