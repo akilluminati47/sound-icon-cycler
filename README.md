@@ -4,13 +4,13 @@ Windhawk mod. Right-click a sound device in Quick Settings (Win+Ctrl+V) to chang
 
 ![Sound output list with changed icons](https://raw.githubusercontent.com/akilluminati47/windhawk-mods/sound-icon-cycler-assets/quick-settings.png)
 
-- **Right-click**: next icon
-- **Shift + right-click**: previous icon
+- **Right-click** (or the Menu key): next icon
+- **Shift + right-click** (or Shift+F10): previous icon
 - **Ctrl + right-click**: back to the Windows icon
 
-Settings > System > Sound follows the choice.
+Each device keeps its own icon. Settings > System > Sound shows the closest match.
 
-Also keeps the spatial sound choice ticked after switching devices (Windows sometimes drops it).
+Also keeps the spatial sound choice ticked after switching devices (a setting turns this off).
 
 Needs Windows 11 24H2 or newer.
 
